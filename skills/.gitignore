@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# 备份文件
+*.bak
+*.backup
+
+# 调试/测试文件（开发完成后）
+debug_*.py
+test_*.py
+check_*.py
+demo_*.py
+diagnose_*.py
+run_*.py
+verify_*.py
+find_*.py
+
+# 旧版本文件
+*_v1*.py
+*_v2*.py
+*_v3*.py
+*_v4*.py
+*_backup.py
+enhanced_*.py
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo

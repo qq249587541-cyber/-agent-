@@ -1,0 +1,386 @@
+"""
+往来科目账龄分析脚本 - 优化版
+支持模糊匹配列名，自动查找"审定1年以内"等列
+增加校验：账龄合计必须等于审定余额
+"""
+import pandas as pd
+import logging
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Union
+from dataclasses import dataclass
+from enum import Enum
+
+logger = logging.getLogger(__name__)
+
+# ============ 配置常量 ============
+
+class SubjectCategory(Enum):
+    ASSET = "asset"
+    LIABILITY = "liability"
+
+
+INTERCOURSE_SUBJECTS = {
+    '应收账款': {'category': SubjectCategory.ASSET, 'keywords': ['应收', '应收账款']},
+    '预付账款': {'category': SubjectCategory.ASSET, 'keywords': ['预付', '预付账款']},
+    '其他应收款': {'category': SubjectCategory.ASSET, 'keywords': ['其他应收', '其他应收款']},
+    '应付账款': {'category': SubjectCategory.LIABILITY, 'keywords': ['应付', '应付账款']},
+    '预收账款': {'category': SubjectCategory.LIABILITY, 'keywords': ['预收', '预收账款']},
+    '合同负债': {'category': SubjectCategory.LIABILITY, 'keywords': ['合同负债']},
+    '其他应付款': {'category': SubjectCategory.LIABILITY, 'keywords': ['其他应付', '其他应付款']},
+}
+
+# 工作表名称匹配模式
+SHEET_PATTERNS = {
+    'current_year': ['明细表-本年', '明细表本年', '本年明细', '明细表', '-本年'],
+    'last_year': ['明细表-上年', '明细表上年', '上年明细', '-上年'],
+}
+
+# 基础列关键词
+BASE_COLUMN_KEYWORDS = {
+    'account_name': ['往来单位名称', '账户名称', '单位名称', '客户名称', '供应商'],
+    'opening': ['期初余额', '期初'],
+    'debit': ['借方', '借方金额'],
+    'credit': ['贷方', '贷方金额'],
+    'closing': ['期末余额', '期末', '审定余额'],
+}
+
+# 账龄列关键词（模糊匹配）
+AGING_COLUMN_KEYWORDS = {
+    'age_1y': ['审定1年以内', '审定 1年以内', '1年以内'],
+    'age_1_2y': ['审定1-2年', '审定 1-2年', '1-2年'],
+    'age_2_3y': ['审定2-3年', '审定 2-3年', '2-3年'],
+    'age_3_4y': ['审定3-4年', '审定 3-4年', '3-4年'],
+    'age_4_5y': ['审定4-5年', '审定 4-5年', '4-5年'],
+    'age_5y_plus': ['审定5年以上', '审定 5年以上', '5年以上'],
+    'age_3y_plus': ['审定3年以上', '审定 3年以上', '3年以上'],
+}
+
+ASSET_AGING_FIELDS = ['age_1y', 'age_1_2y', 'age_2_3y', 'age_3_4y', 'age_4_5y', 'age_5y_plus']
+LIABILITY_AGING_FIELDS = ['age_1y', 'age_1_2y', 'age_2_3y', 'age_3y_plus']
+
+
+def recognize_subject_from_filename(filename: str) -> Optional[str]:
+    """从文件名识别科目类型"""
+    sorted_subjects = sorted(
+        INTERCOURSE_SUBJECTS.items(),
+        key=lambda x: max(len(k) for k in x[1].get('keywords', [])),
+        reverse=True
+    )
+    
+    for subject_name, config in sorted_subjects:
+        for keyword in config.get('keywords', []):
+            if keyword in filename:
+                return subject_name
+    return None
+
+
+def get_subject_category(subject_name: str) -> SubjectCategory:
+    """获取科目分类"""
+    config = INTERCOURSE_SUBJECTS.get(subject_name)
+    if config:
+        return config['category']
+    if '应付' in subject_name or '预收' in subject_name or '负债' in subject_name:
+        return SubjectCategory.LIABILITY
+    return SubjectCategory.ASSET
+
+
+def find_sheet_by_pattern(wb, pattern_list: List[str]) -> Optional[str]:
+    """根据模式列表查找匹配的工作表名称"""
+    for sheet_name in wb.sheetnames:
+        sheet_lower = sheet_name.lower()
+        for pattern in pattern_list:
+            if pattern.lower() in sheet_lower:
+                return sheet_name
+    return None
+
+
+def find_column_by_keywords(df_columns, keywords_dict: Dict[str, List[str]]) -> Dict[str, int]:
+    """
+    根据关键词模糊匹配列
+    返回: {列key: 列索引}
+    """
+    result = {}
+    
+    for col_key, keywords in keywords_dict.items():
+        for idx, col in enumerate(df_columns):
+            col_str = str(col).strip().replace(' ', '')
+            for keyword in keywords:
+                # 精确匹配或包含关系
+                if keyword.replace(' ', '') in col_str:
+                    result[col_key] = idx
+                    break
+            if col_key in result:
+                break
+    
+    return result
+
+
+def standardize_amount(value) -> float:
+    """标准化金额为数值"""
+    if pd.isna(value):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    
+    value_str = str(value).strip().replace(',', '')
+    if value_str.startswith('(') and value_str.endswith(')'):
+        value_str = '-' + value_str[1:-1]
+    
+    try:
+        return float(value_str)
+    except ValueError:
+        return 0.0
+
+
+def calculate_fifo_aging(opening: float,
+                         debit: float,
+                         credit: float,
+                         closing: float,
+                         category: SubjectCategory,
+                         last_year_aging: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """FIFO账龄计算"""
+    
+    # 上年账龄滚动到本年
+    if category == SubjectCategory.ASSET:
+        opening_aging = {
+            'age_1_2y': last_year_aging.get('age_1y', 0) if last_year_aging else 0,
+            'age_2_3y': last_year_aging.get('age_1_2y', 0) if last_year_aging else 0,
+            'age_3_4y': last_year_aging.get('age_2_3y', 0) if last_year_aging else 0,
+            'age_4_5y': last_year_aging.get('age_3_4y', 0) if last_year_aging else 0,
+            'age_5y_plus': (last_year_aging.get('age_4_5y', 0) + last_year_aging.get('age_5y_plus', 0)) if last_year_aging else 0,
+        }
+    else:
+        opening_aging = {
+            'age_1_2y': last_year_aging.get('age_1y', 0) if last_year_aging else 0,
+            'age_2_3y': last_year_aging.get('age_1_2y', 0) if last_year_aging else 0,
+            'age_3y_plus': (last_year_aging.get('age_2_3y', 0) + last_year_aging.get('age_3y_plus', 0)) if last_year_aging else 0,
+        }
+    
+    # 根据科目类型确定增减方向
+    if category == SubjectCategory.ASSET:
+        increase = debit
+        decrease = credit
+    else:
+        increase = credit
+        decrease = debit
+    
+    # 期初余额合计调整
+    opening_total = sum(opening_aging.values())
+    actual_opening = abs(opening)
+    
+    if opening_total > 0 and abs(opening_total - actual_opening) > 0.01:
+        ratio = actual_opening / opening_total
+        for key in opening_aging:
+            opening_aging[key] *= ratio
+    elif opening_total == 0 and actual_opening > 0:
+        opening_aging['age_1_2y'] = actual_opening
+    
+    # FIFO冲减
+    remaining_decrease = decrease
+    
+    for key in opening_aging:
+        if remaining_decrease > 0 and opening_aging[key] > 0:
+            deduct = min(remaining_decrease, opening_aging[key])
+            opening_aging[key] -= deduct
+            remaining_decrease -= deduct
+    
+    remaining_increase = max(0, increase - remaining_decrease)
+    
+    # 构建结果
+    result = {'age_1y': remaining_increase}
+    result.update(opening_aging)
+    
+    return result
+
+
+def validate_and_adjust_aging(aging: Dict[str, float], expected_closing: float, tolerance: float = 0.01) -> Tuple[Dict[str, float], bool]:
+    """
+    校验并调整账龄，确保合计等于审定余额
+    
+    Returns:
+        (调整后的账龄字典, 是否需要调整)
+    """
+    total = sum(aging.values())
+    expected = abs(expected_closing)
+    
+    if abs(total - expected) <= tolerance:
+        # 在容差范围内，无需调整
+        for key in aging:
+            aging[key] = round(aging[key], 2)
+        return aging, False
+    
+    if total == 0:
+        # 合计为0但期望不为0，全部放在1年以内
+        aging['age_1y'] = expected
+        for key in aging:
+            if key != 'age_1y':
+                aging[key] = 0.0
+        return aging, True
+    
+    # 按比例调整
+    ratio = expected / total
+    for key in aging:
+        aging[key] = round(aging[key] * ratio, 2)
+    
+    return aging, True
+
+
+def analyze_and_write_back(archive_path: Union[str, Path],
+                           subject_name: Optional[str] = None) -> Dict:
+    """
+    分析底稿账龄并写回文件（带模糊匹配和校验）
+    """
+    from openpyxl import load_workbook
+    
+    archive_path = Path(archive_path)
+    result = {
+        'success': False,
+        'subject_name': subject_name,
+        'records_processed': 0,
+        'validation_errors': 0,
+        'message': ''
+    }
+    
+    # 1. 识别科目类型
+    if subject_name is None:
+        subject_name = recognize_subject_from_filename(archive_path.name)
+    
+    if not subject_name:
+        result['message'] = '无法从文件名识别科目类型'
+        return result
+    
+    result['subject_name'] = subject_name
+    category = get_subject_category(subject_name)
+    logger.info(f"处理科目: {subject_name} ({category.value})")
+    
+    # 2. 加载工作簿
+    try:
+        wb = load_workbook(archive_path)
+    except Exception as e:
+        result['message'] = f'加载底稿失败: {e}'
+        return result
+    
+    # 3. 查找工作表
+    current_sheet_name = find_sheet_by_pattern(wb, SHEET_PATTERNS['current_year'])
+    last_sheet_name = find_sheet_by_pattern(wb, SHEET_PATTERNS['last_year'])
+    
+    if not current_sheet_name:
+        wb.close()
+        result['message'] = '未找到本年明细表'
+        return result
+    
+    logger.info(f"本年工作表: {current_sheet_name}")
+    if last_sheet_name:
+        logger.info(f"上年工作表: {last_sheet_name}")
+    
+    try:
+        # 4. 读取数据并识别列
+        df_current = pd.read_excel(archive_path, sheet_name=current_sheet_name, header=8)
+        
+        # 识别基础列
+        base_cols = find_column_by_keywords(df_current.columns, BASE_COLUMN_KEYWORDS)
+        logger.info(f"基础列: {base_cols}")
+        
+        # 识别账龄列
+        aging_cols = find_column_by_keywords(df_current.columns, AGING_COLUMN_KEYWORDS)
+        logger.info(f"账龄列: {aging_cols}")
+        
+        if 'account_name' not in base_cols:
+            wb.close()
+            result['message'] = f'无法识别账户名称列，可用列: {list(df_current.columns)}'
+            return result
+        
+        if not aging_cols:
+            wb.close()
+            result['message'] = f'无法识别账龄列，可用列: {list(df_current.columns)}'
+            return result
+        
+        # 5. 读取上年数据（如有）
+        last_year_data = {}
+        if last_sheet_name:
+            try:
+                df_last = pd.read_excel(archive_path, sheet_name=last_sheet_name, header=8)
+                # 上年使用相同的账龄列关键词
+                last_aging_cols = find_column_by_keywords(df_last.columns, AGING_COLUMN_KEYWORDS)
+                
+                for idx, row in df_last.iterrows():
+                    name = str(row.iloc[base_cols['account_name']]).strip()
+                    if name and name != 'nan':
+                        aging = {}
+                        for key, col_idx in last_aging_cols.items():
+                            aging[key] = standardize_amount(row.iloc[col_idx])
+                        last_year_data[name] = aging
+            except Exception as e:
+                logger.warning(f"读取上年数据失败: {e}")
+        
+        # 6. 处理数据并写回
+        ws = wb[current_sheet_name]
+        records_processed = 0
+        validation_errors = 0
+        
+        # 从第10行开始处理
+        for excel_row in range(10, ws.max_row + 1):
+            # 读取账户名称
+            cell_value = ws.cell(row=excel_row, column=base_cols['account_name'] + 1).value
+            if not cell_value:
+                continue
+            
+            name = str(cell_value).strip()
+            if not name or name == 'nan' or '合计' in name or '小计' in name:
+                continue
+            
+            # 读取数据
+            opening = standardize_amount(ws.cell(row=excel_row, column=base_cols['opening'] + 1).value) if 'opening' in base_cols else 0
+            debit = standardize_amount(ws.cell(row=excel_row, column=base_cols['debit'] + 1).value) if 'debit' in base_cols else 0
+            credit = standardize_amount(ws.cell(row=excel_row, column=base_cols['credit'] + 1).value) if 'credit' in base_cols else 0
+            closing = standardize_amount(ws.cell(row=excel_row, column=base_cols['closing'] + 1).value) if 'closing' in base_cols else 0
+            
+            # 获取上年账龄
+            last_aging = last_year_data.get(name)
+            
+            # FIFO计算
+            aging_result = calculate_fifo_aging(opening, debit, credit, closing, category, last_aging)
+            
+            # 校验并调整
+            aging_result, was_adjusted = validate_and_adjust_aging(aging_result, closing)
+            
+            if was_adjusted:
+                validation_errors += 1
+                logger.debug(f"行{excel_row} {name}: 账龄已调整以匹配审定余额 {closing}")
+            
+            # 写回账龄列
+            for key, col_idx in aging_cols.items():
+                if key in aging_result:
+                    ws.cell(row=excel_row, column=col_idx + 1).value = aging_result[key]
+            
+            records_processed += 1
+        
+        # 保存文件
+        wb.save(archive_path)
+        wb.close()
+        
+        result['success'] = True
+        result['records_processed'] = records_processed
+        result['validation_errors'] = validation_errors
+        result['message'] = f'成功处理 {records_processed} 条记录'
+        
+        if validation_errors > 0:
+            result['message'] += f'（其中 {validation_errors} 条进行了校验调整）'
+        
+        logger.info(f"文件已更新: {archive_path}")
+        
+    except Exception as e:
+        logger.exception("处理失败")
+        wb.close()
+        result['message'] = f'处理失败: {e}'
+    
+    return result
+
+
+# 便捷函数
+process_archive = analyze_and_write_back
+
+
+if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO)
+    print("Aging analyzer with fuzzy matching and validation")
